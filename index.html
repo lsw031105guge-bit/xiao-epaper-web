@@ -246,6 +246,7 @@
   .nfc-status{
     font-family:var(--mono); font-size:12px; color:var(--ink-soft);
     margin-top:12px; letter-spacing:.04em; line-height:1.8; min-height:1.8em;
+    white-space:pre-line;
   }
   .btn{
     font-family:var(--serif); font-size:15px; letter-spacing:.1em;
@@ -1315,40 +1316,138 @@ $('copyBtnB').addEventListener('click', () => {
 
 /* =====================================================================
  * Web NFC：Android Chrome 直接把二进制 XEPR 帧写入 XIAO
- *   MIME 记录 application/x-xiao-epaper，payload 即 3920 B 协议帧
+ *   MIME 记录 application/x-xiao-epaper，payload 即完整协议帧
  * =================================================================== */
-if ('NDEFReader' in window) {
-  $('nfcBtn').style.display = '';
-  if (!window.isSecureContext) {
-    $('nfcStatus').textContent =
-      '提示：当前页面非 HTTPS/localhost，写入可能被浏览器拒绝';
+const NfcIO = {
+  abort: null,          // 当前写入的 AbortController（用于手动取消）
+};
+
+/* 查询 Web NFC 权限状态：'granted' | 'denied' | 'prompt' | 'unknown'。
+ * Permissions API 对 nfc 的支持因浏览器而异，失败返回 'unknown'，不阻塞写入。 */
+async function queryNfcPermission() {
+  try {
+    const p = await navigator.permissions.query({ name: 'nfc' });
+    return p.state;
+  } catch {
+    return 'unknown';
   }
 }
 
-$('nfcBtn').addEventListener('click', async () => {
-  if (!S.bin) return;
+/* 权限被拒时的统一排障指引。Web NFC 的"被拒绝"在 HTTPS + 安卓 Chrome 下几乎都是
+ * 这两类系统级原因：
+ *   1) Android 12+ 没给浏览器"附近的设备"系统权限（NFC 归此权限组）；
+ *   2) 浏览器站点权限里 NFC 曾被点"阻止"（会被记住，不再弹窗，必须手动改回）。 */
+const NFC_DENIED_HINT =
+  'NFC 写入权限被拒绝。请按顺序检查后重试：\n' +
+  '① Android 系统设置 → 应用 → Chrome（或 Edge）→ 权限 → 附近的设备 → 允许（Android 12+ 必须，NFC 归此权限组）；\n' +
+  '② 浏览器地址栏左侧 🔒 → 站点设置 → NFC → 允许（若之前误点"阻止"会被记住，必须手动改回）；\n' +
+  '③ 下拉通知栏确认系统 NFC 已开启；\n' +
+  '④ 仍不行可改用下方 XEPR2A/XEPR2B 文本 + NFC Tools 写入。';
+
+(function nfcSetup(){
   const btn = $('nfcBtn'), st = $('nfcStatus');
-  btn.disabled = true;
-  st.textContent = '请将手机贴近 XIAO，写入期间保持不动（约数秒）…';
+
+  if (!window.isSecureContext) {
+    // 非安全上下文下 Web NFC 一定不可用（NDEFReader 也不会暴露）。
+    st.textContent =
+      '当前页面不是 HTTPS/localhost，Web NFC 写入会被浏览器禁用。' +
+      '请改用 HTTPS 打开本页（例如 GitHub Pages 或本机 https 服务器）后，按钮会自动出现。';
+    return;
+  }
+
+  if (typeof NDEFReader === 'undefined') {
+    // 安全上下文但无 API：不是 Android 上的 Chrome/Edge。
+    st.textContent =
+      '当前浏览器不支持 Web NFC（需 Android 上的 Chrome 或 Edge）。' +
+      'iOS 请改用 NFC Tools 复制下方 HEX 文本写入。';
+    return;
+  }
+
+  btn.style.display = '';
+
+  /* 启动时预检一次权限：若已被浏览器/系统记成"拒绝"，直接给排障指引，
+   * 免得用户每次点写按钮都撞同一个 NotAllowedError。'prompt'/'unknown' 不提示。 */
+  queryNfcPermission().then(state => {
+    if (state === 'denied') {
+      st.textContent = NFC_DENIED_HINT;
+    }
+  });
+})();
+
+$('nfcBtn').addEventListener('click', async () => {
+  const btn = $('nfcBtn'), st = $('nfcStatus');
+
+  // 正在写入时再点一次 = 手动取消。
+  if (NfcIO.abort) {
+    NfcIO.abort.abort();
+    return;
+  }
+
+  if (!S.bin) {
+    st.textContent = '请先上传图片并完成转换，再写入 NFC。';
+    return;
+  }
+
+  /* 写入前预检权限：'denied' 时 write() 一定会抛 NotAllowedError 且不再弹窗，
+   * 直接给排障指引，省掉一次注定失败的 60 秒等待。'prompt' 继续走 write()，
+   * 由浏览器弹授权框。 */
+  const perm = await queryNfcPermission();
+  if (perm === 'denied') {
+    st.textContent = NFC_DENIED_HINT;
+    return;
+  }
+
+  const c4 = S.panel === 'c4';
+
+  btn.textContent = '写入中… 点此取消';
+  st.textContent = c4
+    ? '请将手机顶部 NFC 线圈紧贴 XIAO，写入约 8 KB 四色帧，保持不动…'
+    : '请将手机顶部 NFC 线圈紧贴 XIAO，写入约 4 KB 图片帧，保持不动…';
+
+  const ctrl = new AbortController();
+  NfcIO.abort = ctrl;
+  // ePaper 全刷（尤其四色）很慢，给足时间；超时即中止返回。
+  const timer = setTimeout(() => { ctrl.abort(); }, 60000);
+
   try {
     const ndef = new NDEFReader();
     await ndef.write({
       records: [{
         recordType: 'mime',
         mediaType: 'application/x-xiao-epaper',
-        data: S.bin,             // 3920 B XEPR 帧（含 CRC32）
+        data: S.bin.slice(),   // 快照，避免写入期间替换 S.bin
       }],
+    }, {
+      signal: ctrl.signal,
+      overwrite: true,
     });
-    st.textContent = S.panel === 'c4'
+
+    st.textContent = c4
       ? '✓ 已写入，四色屏全刷约需 20–25 秒，期间请保持供电不要断开…'
       : '✓ 已写入，墨水屏应已刷新显示图片';
     setTimeout(() => { if (st.textContent.startsWith('✓')) st.textContent = ''; }, 5000);
   } catch (e) {
-    const reason = (e && (e.message || e.name)) ? (e.message || e.name) : String(e);
-    st.textContent = '写入失败：' + reason +
-      '（需 Chrome/Android、系统 NFC 已开启、页面经 HTTPS 或 localhost 打开）';
+    const name = (e && e.name) || '';
+    let why;
+
+    if (name === 'AbortError') {
+      why = '已取消，或 60 秒内未检测到 NFC 标签。请确认系统 NFC 已开启，把手机贴近 XIAO 线圈后重试。';
+    } else if (name === 'NotAllowedError') {
+      why = NFC_DENIED_HINT;
+    } else if (name === 'SecurityError') {
+      why = '页面非安全上下文，Web NFC 被禁用；请用 HTTPS 打开本页。';
+    } else if (name === 'NotSupportedError') {
+      why = '此设备/浏览器不支持 Web NFC 写入。';
+    } else {
+      why = (e && e.message) || name || String(e);
+    }
+
+    st.textContent = '写入失败：' + why;
+  } finally {
+    clearTimeout(timer);
+    if (NfcIO.abort === ctrl) NfcIO.abort = null;
+    btn.textContent = '写入到 XIAO（Web NFC）';
   }
-  btn.disabled = false;
 });
 function fallbackCopy(text){
   const ta = document.createElement('textarea');
